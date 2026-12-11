@@ -80,7 +80,10 @@ def call_llm_sync(
             _anthropic_sampling_kwargs(ai_provider.extraction_model, temperature=temperature)
         )
         message = _anthropic_create(ai_provider.client, request_kwargs)
-        return message.content[0].text.strip()
+        text_blocks = [block.text for block in message.content if block.type == "text"]
+        if not text_blocks:
+            raise ValueError("Anthropic response contained no text")
+        return "".join(text_blocks).strip()
 
     elif "ollama" in provider_name:
         options: dict = {
