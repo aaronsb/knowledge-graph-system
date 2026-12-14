@@ -1188,22 +1188,25 @@ async def get_concept_details(
         # Build instances list first
         instances_raw = instances_result or []
 
-        # Workaround for Apache AGE OPTIONAL MATCH bug (acts as cross-join, not outer join)
-        # See: https://www.mail-archive.com/dev@age.apache.org/msg05690.html
-        # The OPTIONAL MATCH in the instances query above returns null for d.filename
-        # even when DocumentMeta exists. Work around by fetching filenames separately.
-        # Collect unique ontology names and fetch their DocumentMeta filenames
-        ontology_names = list(set(r['document'] for r in instances_raw if r.get('document')))
-        ontology_filenames = {}
-        if ontology_names:
-            for ontology in ontology_names:
-                doc_result = client._execute_cypher(
-                    "MATCH (d:DocumentMeta {ontology: $ontology}) RETURN d.filename as filename",
-                    params={"ontology": ontology},
-                    fetch_one=True
-                )
-                if doc_result and doc_result.get('filename'):
-                    ontology_filenames[ontology] = doc_result['filename']
+        # AGE can omit the optional DocumentMeta match. Recover filenames
+        # through the specific source links rather than picking an arbitrary
+        # document from an ontology that may contain multiple uploads.
+        missing_filename_sources = sorted({
+            record['source_id'] for record in instances_raw if not record.get('filename')
+        })
+        source_filenames = {}
+        if missing_filename_sources:
+            filename_rows = client._execute_cypher(
+                """
+                MATCH (d:DocumentMeta)-[:HAS_SOURCE]->(s:Source)
+                WHERE s.source_id IN $source_ids
+                RETURN s.source_id as source_id, d.filename as filename
+                """,
+                params={"source_ids": missing_filename_sources},
+            ) or []
+            for row in filename_rows:
+                if row.get('filename'):
+                    source_filenames[row['source_id']] = row['filename']
 
         instances = [
             ConceptInstance(
@@ -1218,7 +1221,7 @@ async def get_concept_details(
                 image_uri=f"/api/sources/{record['source_id']}/image" if record.get('content_type') == 'image' and record.get('storage_key') else None,
                 storage_key=record.get('storage_key'),
                 # ADR-304: Source provenance from DocumentMeta (with AGE OPTIONAL MATCH workaround)
-                filename=record.get('filename') or ontology_filenames.get(record.get('document')),
+                filename=record.get('filename') or source_filenames.get(record['source_id']),
                 source_type=record.get('source_type'),
                 source_path=record.get('source_path'),
                 source_hostname=record.get('source_hostname')
