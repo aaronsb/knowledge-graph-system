@@ -7,7 +7,10 @@ from fixed rows, so these tests pin how rows become ConceptRelationships,
 not the Cypher engine.
 """
 
+import asyncio
+
 from api.app.lib.age_client.ontology import concept_in_ontology
+from api.app.routes import queries
 from api.app.routes.queries import _fetch_concept_relationships
 
 
@@ -82,3 +85,46 @@ def test_membership_predicate_covers_both_membership_models():
         "(t.ontology = 'ai-moats' OR "
         "EXISTS((t)-[:APPEARS]->(:Source)-[:SCOPED_BY]->(:Ontology {name: 'ai-moats'})))"
     )
+
+
+def test_concept_evidence_filename_fallback_uses_source_id(monkeypatch):
+    # The AGE optional match may omit metadata. An ontology can contain more
+    # than one document, so its name alone cannot identify a given passage.
+    class EvidenceClient:
+        def _execute_cypher(self, query, params=None, fetch_one=False):
+            if "RETURN c, documents" in query:
+                return {"c": {"properties": {"concept_id": "c_target"}}, "documents": ["docs"]}
+            if "i.quote as quote" in query:
+                return [
+                    {
+                        "quote": source_id,
+                        "document": "docs",
+                        "paragraph": 1,
+                        "source_id": source_id,
+                        "filename": filename,
+                    }
+                    for source_id, filename in [
+                        ("source-a", "first.md"),
+                        ("source-b", None),
+                        ("unlinked-source", None),
+                    ]
+                ]
+            if params == {"ontology": "docs"}:
+                return {"filename": "first.md"}
+            if "-[:HAS_SOURCE]->(s:Source)" in query:
+                assert set(params["source_ids"]) == {"source-b", "unlinked-source"}
+                return [{"source_id": "source-b", "filename": "second.md"}]
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(queries, "get_age_client", EvidenceClient)
+    monkeypatch.setattr(queries, "_fetch_concept_relationships", lambda *args: ([], []))
+    result = asyncio.run(queries.get_concept_details("c_target", current_user=None))
+
+    assert [(i.source_id, i.filename) for i in result.instances] == [
+        ("source-a", "first.md"),
+        ("source-b", "second.md"),
+        ("unlinked-source", None),
+    ]
